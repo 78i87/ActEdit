@@ -11,12 +11,12 @@ For each layer:
 from __future__ import annotations
 
 import torch
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 
 def run_svd_per_layer(
-    activations_a: Dict[int, List[torch.Tensor]],
-    activations_b: Dict[int, List[torch.Tensor]],
+    activations_a: Dict[int, torch.Tensor],
+    activations_b: Dict[int, torch.Tensor],
     top_k: int = 4,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]:
@@ -24,8 +24,8 @@ def run_svd_per_layer(
     Run SVD on the per-layer difference matrices.
 
     For each layer l:
-      - A_l = stack(activations_a[l])  [n_prompts, hidden_dim]
-      - B_l = stack(activations_b[l])  [n_prompts, hidden_dim]
+      - A_l = activations_a[l]  [n_prompts, hidden_dim]
+      - B_l = activations_b[l]  [n_prompts, hidden_dim]
       - D_l = A_l - B_l
       - Center: D_l = D_l - D_l.mean(dim=0)
       - U, S, Vh = svd(D_l)
@@ -45,27 +45,36 @@ def run_svd_per_layer(
             progress_callback(msg)
 
     layer_indices = sorted(set(activations_a.keys()) & set(activations_b.keys()))
-    n_pairs_a = len(activations_a.get(layer_indices[0], []))
-    n_pairs_b = len(activations_b.get(layer_indices[0], []))
+    if not layer_indices:
+        raise ValueError("No overlapping layers found between Set A and Set B activations.")
+
+    first_layer = layer_indices[0]
+    n_pairs_a = activations_a[first_layer].shape[0]
+    n_pairs_b = activations_b[first_layer].shape[0]
 
     if n_pairs_a != n_pairs_b:
         raise ValueError(
             f"Set A and Set B must have same number of prompts (got {n_pairs_a} vs {n_pairs_b})"
         )
+    if n_pairs_a == 0:
+        raise ValueError("Prompt sets are empty; at least one prompt pair is required.")
 
     n_pairs = n_pairs_a
-    actual_k = min(top_k, n_pairs, activations_a[layer_indices[0]][0].shape[-1])
+    hidden_dim = activations_a[first_layer].shape[-1]
+    actual_k = min(top_k, n_pairs, hidden_dim)
 
     for i, layer_idx in enumerate(layer_indices):
         log(f"SVD layer {i + 1}/{len(layer_indices)}...")
-        list_a = activations_a[layer_idx]
-        list_b = activations_b[layer_idx]
-        A = torch.cat(list_a, dim=0)  # [n_pairs, hidden_dim]
-        B = torch.cat(list_b, dim=0)  # [n_pairs, hidden_dim]
+        A = activations_a[layer_idx]
+        B = activations_b[layer_idx]
+        if A.shape != B.shape:
+            raise ValueError(
+                f"Activation shape mismatch in layer {layer_idx}: {tuple(A.shape)} vs {tuple(B.shape)}"
+            )
         D = A.float() - B.float()  # [n_pairs, hidden_dim]
         D = D - D.mean(dim=0)  # center
 
-        U, S, Vh = torch.linalg.svd(D, full_matrices=False)
+        _, S, Vh = torch.linalg.svd(D, full_matrices=False)
         # Vh rows are right singular vectors; top-k by singular value
         dirs = Vh[:actual_k].clone()  # [k, hidden_dim]
         svs = S[:actual_k].clone()  # [k]

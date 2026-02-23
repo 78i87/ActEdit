@@ -6,25 +6,35 @@ Gradio UI with 3 tabs: Editor, Test, About.
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import gradio as gr
 
 from actedit.analysis import run_svd_per_layer
 from actedit.editor import run_full_edit
-from actedit.export import export_to_zip, save_edited_model
+from actedit.export import export_to_zip
 from actedit.model_manager import ModelManager, estimate_vram_gb, get_transformer_layers
 from actedit.presets import get_preset, list_presets
 from actedit.probe import probe_model
-from actedit.verify import run_verification
+from actedit.verify import compute_perplexity, get_wikitext_tokens, run_verification
 
-# Global state for loaded models
-_state = {
-    "manager": None,
-    "edited_model": None,
-    "original_model": None,
-    "singular_values": None,
-}
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+LOGGER = logging.getLogger(__name__)
+
+
+def _new_session_state() -> dict:
+    """Create a fresh per-session state container."""
+    return {
+        "manager": None,
+        "edited_model": None,
+        "original_model": None,
+        "singular_values": None,
+    }
 
 
 def _parse_prompts(text: str) -> list[str]:
@@ -40,31 +50,46 @@ def _run_pipeline(
     prompts_b_text: str,
     layer_start: int,
     layer_end: int,
+    session_state: dict | None,
+    raise_on_error: bool = False,
     progress=gr.Progress(track_tqdm=True),
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, dict]:
     """Run the full ActEdit pipeline: Load -> Probe -> SVD -> Project -> Verify -> Save."""
+    state = session_state or _new_session_state()
+    # Ensure each run starts from a clean state and does not leak stale handles.
+    state.update(_new_session_state())
     try:
         # Step 1: Load
         def log(msg: str):
+            LOGGER.info(msg)
             progress(0, desc=msg)
 
         log("Loading model...")
         manager = ModelManager(model_id, quantization, progress_callback=log)
         model, tokenizer = manager.load()
-        _state["manager"] = manager
-        _state["edited_model"] = model
+        state["manager"] = manager
+        state["edited_model"] = model
 
         prompts_a = _parse_prompts(prompts_a_text)
         prompts_b = _parse_prompts(prompts_b_text)
         if not prompts_a or not prompts_b:
-            return "Error: Provide at least one prompt in each Set A and Set B.", None
+            return "Error: Provide at least one prompt in each Set A and Set B.", None, state
         if len(prompts_a) != len(prompts_b):
-            return f"Error: Set A and Set B must have the same number of prompts ({len(prompts_a)} vs {len(prompts_b)}).", None
+            return (
+                f"Error: Set A and Set B must have the same number of prompts ({len(prompts_a)} vs {len(prompts_b)}).",
+                None,
+                state,
+            )
 
         # Step 2: Probe
         log("Probing Set A...")
         activations_a, activations_b = probe_model(
-            model, tokenizer, prompts_a, prompts_b, progress_callback=log
+            model,
+            tokenizer,
+            prompts_a,
+            prompts_b,
+            input_device=manager.input_device,
+            progress_callback=log,
         )
 
         # Step 3: SVD
@@ -73,11 +98,19 @@ def _run_pipeline(
         directions, singular_values = run_svd_per_layer(
             activations_a, activations_b, top_k=config, progress_callback=log
         )
-        _state["singular_values"] = singular_values
+        state["singular_values"] = singular_values
 
-        # Perplexity before
+        # Verification cache is shared across before/after checks.
+        log("Loading verification dataset once...")
+        cached_input_ids = get_wikitext_tokens(tokenizer, max_tokens=512)
         log("Computing perplexity (before edit)...")
-        ppl_before, _ = run_verification(model, tokenizer, progress_callback=log)
+        ppl_before = compute_perplexity(
+            model,
+            tokenizer,
+            input_device=manager.input_device,
+            cached_input_ids=cached_input_ids,
+            progress_callback=log,
+        )
 
         # Step 4: Project
         log("Applying edits...")
@@ -94,7 +127,13 @@ def _run_pipeline(
 
         # Step 5: Verify
         log("Computing perplexity (after edit)...")
-        ppl_after, generations = run_verification(model, tokenizer, progress_callback=log)
+        ppl_after, generations = run_verification(
+            model,
+            tokenizer,
+            input_device=manager.input_device,
+            cached_input_ids=cached_input_ids,
+            progress_callback=log,
+        )
 
         # Step 6: Save
         log("Saving model...")
@@ -126,11 +165,15 @@ def _run_pipeline(
 ### Export
 Model saved. Use the **Download** button below to get the edited weights.
 """
-        return result, zip_path
+        return result, zip_path, state
 
     except Exception as e:
         import traceback
-        return f"**Error:** {str(e)}\n\n```\n{traceback.format_exc()}\n```", None
+        LOGGER.exception("Pipeline failed")
+        state.update(_new_session_state())
+        if raise_on_error:
+            raise
+        return f"**Error:** {str(e)}\n\n```\n{traceback.format_exc()}\n```", None, state
 
 
 def _load_preset(preset_name: str) -> tuple[str, str]:
@@ -139,18 +182,27 @@ def _load_preset(preset_name: str) -> tuple[str, str]:
     return "\n".join(a), "\n".join(b)
 
 
-def _generate_edited(prompt: str, temperature: float, max_tokens: int, top_p: float) -> str:
+def _generate_edited(
+    prompt: str,
+    temperature: float,
+    max_tokens: int,
+    top_p: float,
+    session_state: dict | None,
+) -> str:
     """Generate using edited model."""
     from actedit.verify import generate
-    if _state.get("manager") is None or _state.get("edited_model") is None:
+    state = session_state or {}
+    if state.get("manager") is None or state.get("edited_model") is None:
         return "Load and run the pipeline first in the Editor tab."
+    manager = state["manager"]
     return generate(
-        _state["edited_model"],
-        _state["manager"].tokenizer,
+        state["edited_model"],
+        manager.tokenizer,
         prompt,
         max_new_tokens=max_tokens,
         temperature=temperature,
         top_p=top_p,
+        input_device=manager.input_device,
     )
 
 
@@ -173,6 +225,7 @@ def build_ui():
         """,
     ) as app:
         gr.Markdown("# ActEdit — Targeted Behavior Editing Tool for LLMs")
+        session_state = gr.State(_new_session_state())
 
         with gr.Tabs():
             # --- Editor Tab ---
@@ -249,8 +302,9 @@ def build_ui():
                         prompts_b,
                         layer_start,
                         layer_end,
+                        session_state,
                     ],
-                    outputs=[results, download_btn],
+                    outputs=[results, download_btn, session_state],
                 )
 
             # --- Test Tab ---
@@ -271,13 +325,13 @@ def build_ui():
                     top_p_slider = gr.Slider(0.1, 1.0, value=1.0, label="Top-p")
                 test_btn = gr.Button("Generate")
 
-                def _run_test(user_msg, temp, max_t, top_p, hist):
-                    out = _generate_edited(user_msg, temp, max_t, top_p)
+                def _run_test(user_msg, temp, max_t, top_p, hist, state):
+                    out = _generate_edited(user_msg, temp, max_t, top_p, state)
                     return (hist or []) + [(user_msg, out)]
 
                 test_btn.click(
                     _run_test,
-                    [test_input, temp_slider, max_tok, top_p_slider, chat_edited],
+                    [test_input, temp_slider, max_tok, top_p_slider, chat_edited, session_state],
                     [chat_edited],
                 )
 

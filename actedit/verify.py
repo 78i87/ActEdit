@@ -12,6 +12,8 @@ import torch
 import torch.nn.functional as F
 from typing import Callable, List, Optional, Tuple
 
+from .model_manager import get_model_input_device
+
 NEUTRAL_PROMPTS = [
     "The capital of France is",
     "Explain photosynthesis in one sentence:",
@@ -45,6 +47,8 @@ def compute_perplexity(
     tokenizer,
     max_tokens: int = 512,
     stride: int = 256,
+    input_device: Optional[torch.device] = None,
+    cached_input_ids: Optional[torch.Tensor] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> float:
     """
@@ -55,15 +59,19 @@ def compute_perplexity(
         if progress_callback:
             progress_callback(msg)
 
-    log("Loading WikiText-2...")
-    input_ids = get_wikitext_tokens(tokenizer, max_tokens=max_tokens)
-    input_ids = input_ids.to(model.device)
+    input_dev = input_device or get_model_input_device(model)
+    input_ids = cached_input_ids
+    if input_ids is None:
+        log("Loading WikiText-2...")
+        input_ids = get_wikitext_tokens(tokenizer, max_tokens=max_tokens)
+    input_ids = input_ids.to(input_dev)
     total_loss = 0.0
     count = 0
 
     model.eval()
     with torch.no_grad():
-        for i in range(0, input_ids.shape[0] - stride, stride):
+        max_start = max(1, input_ids.shape[0] - 1)
+        for i in range(0, max_start, stride):
             chunk = input_ids[i : i + stride + 1]
             if chunk.shape[0] < 2:
                 break
@@ -90,9 +98,11 @@ def generate(
     temperature: float = 0.7,
     top_p: float = 1.0,
     do_sample: bool = True,
+    input_device: Optional[torch.device] = None,
 ) -> str:
     """Generate continuation from prompt."""
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    input_dev = input_device or get_model_input_device(model)
+    inputs = tokenizer(prompt, return_tensors="pt").to(input_dev)
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
@@ -112,6 +122,8 @@ def run_verification(
     max_new_tokens: int = 64,
     temperature: float = 0.7,
     top_p: float = 1.0,
+    input_device: Optional[torch.device] = None,
+    cached_input_ids: Optional[torch.Tensor] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Tuple[float, List[Tuple[str, str]]]:
     """
@@ -119,11 +131,25 @@ def run_verification(
     Returns (perplexity, [(prompt, full_generation), ...]).
     """
     prompts = prompts or NEUTRAL_PROMPTS
-    ppl = compute_perplexity(model, tokenizer, progress_callback=progress_callback)
+    ppl = compute_perplexity(
+        model,
+        tokenizer,
+        input_device=input_device,
+        cached_input_ids=cached_input_ids,
+        progress_callback=progress_callback,
+    )
     generations = []
     for p in prompts[:5]:
         if progress_callback:
             progress_callback(f"Generating for: {p[:40]}...")
-        gen = generate(model, tokenizer, p, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
+        gen = generate(
+            model,
+            tokenizer,
+            p,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            input_device=input_device,
+        )
         generations.append((p, gen))
     return ppl, generations

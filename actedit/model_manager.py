@@ -8,14 +8,15 @@ via bitsandbytes. Provides VRAM estimation and dual-model state
 
 from __future__ import annotations
 
+import logging
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from typing import Optional, Literal, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from transformers import AutoTokenizer
 
 QuantizationType = Literal["4bit", "8bit", "fp16"]
+LOGGER = logging.getLogger(__name__)
 
 
 def estimate_vram_gb(
@@ -82,6 +83,49 @@ def get_target_projection_names(model: torch.nn.Module) -> set[str]:
     return names
 
 
+def resolve_model_device(model: torch.nn.Module) -> torch.device:
+    """
+    Resolve a usable device for model tensors.
+    Handles normal modules and HF models loaded with device_map="auto".
+    """
+    for parameter in model.parameters():
+        if parameter.device.type != "meta":
+            return parameter.device
+
+    for buffer in model.buffers():
+        if buffer.device.type != "meta":
+            return buffer.device
+
+    # device_map="auto" may keep placement metadata even when parameters
+    # are lazily materialized across devices.
+    hf_map = getattr(model, "hf_device_map", None)
+    if isinstance(hf_map, dict):
+        for location in hf_map.values():
+            if isinstance(location, int):
+                return torch.device(f"cuda:{location}")
+            if isinstance(location, str):
+                if location == "disk":
+                    continue
+                return torch.device(location)
+
+    return torch.device("cpu")
+
+
+def get_model_input_device(model: torch.nn.Module) -> torch.device:
+    """
+    Resolve the preferred input device (usually token embeddings).
+    Falls back to the first concrete model parameter/buffer device.
+    """
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_embeddings):
+        embeddings = get_input_embeddings()
+        if embeddings is not None and hasattr(embeddings, "weight"):
+            weight = embeddings.weight
+            if weight is not None and weight.device.type != "meta":
+                return weight.device
+    return resolve_model_device(model)
+
+
 class ModelManager:
     """
     Manages loading and state of original + edited models.
@@ -100,13 +144,17 @@ class ModelManager:
         self._model: Optional[torch.nn.Module] = None
         self._tokenizer = None
         self._original_state: Optional[dict] = None  # For reverting / comparison
+        self._input_device = torch.device("cpu")
 
     def _log(self, msg: str):
+        LOGGER.info(msg)
         if self.progress_callback:
             self.progress_callback(msg)
 
     def load(self) -> tuple[torch.nn.Module, "AutoTokenizer"]:
         """Load model and tokenizer. Returns (model, tokenizer)."""
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
         self._log("Loading tokenizer...")
         self._tokenizer = AutoTokenizer.from_pretrained(
             self.model_id,
@@ -138,6 +186,7 @@ class ModelManager:
 
         self._model = AutoModelForCausalLM.from_pretrained(**load_kwargs)
         self._model.eval()
+        self._input_device = get_model_input_device(self._model)
 
         self._log("Model loaded.")
         return self._model, self._tokenizer
@@ -153,6 +202,12 @@ class ModelManager:
         if self._tokenizer is None:
             raise RuntimeError("Tokenizer not loaded. Call load() first.")
         return self._tokenizer
+
+    @property
+    def input_device(self) -> torch.device:
+        if self._model is None:
+            raise RuntimeError("Model not loaded. Call load() first.")
+        return self._input_device
 
     def get_layers(self):
         """Get transformer block modules for probing/editing."""

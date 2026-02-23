@@ -7,21 +7,23 @@ for a complete HF-compatible model directory.
 
 from __future__ import annotations
 
-import io
 import json
+import logging
 import os
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from safetensors.torch import save_file
 
+LOGGER = logging.getLogger(__name__)
 
-def _convert_state_dict_to_safetensors(state_dict: dict) -> dict:
+def _convert_state_dict_to_safetensors(state_dict: dict, strict: bool = True) -> dict:
     """Convert state dict to standard tensors. Dequantize any bnb Params4bit/8bit."""
     out = {}
+    failures = {}
     try:
         import bitsandbytes as bnb
     except ImportError:
@@ -29,7 +31,7 @@ def _convert_state_dict_to_safetensors(state_dict: dict) -> dict:
 
     for k, v in state_dict.items():
         if isinstance(v, torch.Tensor):
-            out[k] = v.contiguous()
+            out[k] = v.detach().contiguous().cpu()
         elif bnb is not None and hasattr(v, "quant_state") and v.quant_state is not None:
             # Dequantize 4-bit
             try:
@@ -38,13 +40,28 @@ def _convert_state_dict_to_safetensors(state_dict: dict) -> dict:
                     v.quant_state,
                     quant_type=getattr(v.quant_state, "quant_type", "nf4"),
                 )
-                out[k] = w.contiguous()
-            except Exception:
+                out[k] = w.contiguous().cpu()
+            except Exception as err_4bit:
                 try:
                     w = bnb.functional.dequantize_blockwise(v.data, quant_state=v.quant_state)
-                    out[k] = w.float().half().contiguous()
-                except Exception:
-                    pass  # Skip if dequantization fails
+                    out[k] = w.float().half().contiguous().cpu()
+                except Exception as err_8bit:
+                    failures[k] = (
+                        f"4-bit dequantization failed: {err_4bit}; "
+                        f"blockwise dequantization failed: {err_8bit}"
+                    )
+        else:
+            failures[k] = f"Unsupported value type for safetensors export: {type(v).__name__}"
+
+    if failures and strict:
+        failed_keys = ", ".join(sorted(failures.keys())[:10])
+        raise RuntimeError(
+            f"Failed to convert {len(failures)} state_dict entries to safetensors. "
+            f"First keys: {failed_keys}"
+        )
+    if failures:
+        LOGGER.warning("Skipped %d state_dict entries during export.", len(failures))
+
     return out
 
 
@@ -53,7 +70,7 @@ def save_edited_model(
     tokenizer,
     output_dir: str,
     shard_size_gb: float = 5.0,
-    progress_callback: Optional[object] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
 ) -> list[str]:
     """
     Save edited model to a directory in HF format.
@@ -64,12 +81,13 @@ def save_edited_model(
     created = []
 
     def log(msg: str):
-        if progress_callback and hasattr(progress_callback, "__call__"):
+        LOGGER.info(msg)
+        if progress_callback:
             progress_callback(msg)
 
     log("Collecting state dict...")
     state_dict = model.state_dict()
-    state_dict = _convert_state_dict_to_safetensors(state_dict)
+    state_dict = _convert_state_dict_to_safetensors(state_dict, strict=True)
 
     shard_size_bytes = int(shard_size_gb * 1024**3)
     total_size = sum(t.numel() * t.element_size() for t in state_dict.values())
@@ -82,7 +100,6 @@ def save_edited_model(
         created.append(str(out_file))
     else:
         weight_map = {}
-        shard_names = []
         names = list(state_dict.keys())
         idx = 0
         for shard_i in range(n_shards):
